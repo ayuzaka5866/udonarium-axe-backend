@@ -8,14 +8,24 @@ import limits from '../../contracts/fixtures/limits.json' with { type: 'json' };
 import lww from '../../contracts/fixtures/lww.json' with { type: 'json' };
 import messages from '../../contracts/fixtures/messages.json' with { type: 'json' };
 import visibility from '../../contracts/fixtures/visibility.json' with { type: 'json' };
+import writes from '../../contracts/fixtures/writes.json' with { type: 'json' };
 import * as protocol from '../../contracts/protocol.js';
 import {
   AUTHORITY_ONLY_EVENTS,
+  AUTHORITY_PEER_ID,
+  AuthorityEvent,
   CLOSE_CODE,
+  CONFIG_ALIAS,
+  CONFIG_IDENTIFIER,
   ERROR_CODES,
   PROTOCOL_VERSION,
   ROLE_REJECT_REASONS,
   ROLL_REJECT_REASONS,
+  SyncEvent,
+  TRANSCRIPTION_FIELD,
+  TRANSCRIPTION_LANGUAGE,
+  TRANSCRIPTION_REFUSALS,
+  TRANSCRIPTION_STOPS,
   judgeUpdate,
 } from '../../contracts/protocol.js';
 import type { UpdateVerdict } from '../../contracts/protocol.js';
@@ -24,6 +34,7 @@ import * as tokens from '../../src/core/auth/tokens.js';
 import { clientMessageSchema, roleRequestSchema, rollRequestSchema } from '../../src/core/rooms/messages.js';
 import { describe as describeObject, viewKind } from '../../src/core/rooms/visibility.js';
 import type { ViewEntry, Viewer } from '../../src/core/rooms/visibility.js';
+import { FakeConn, FakeHost } from './fake-host.js';
 
 describe('the LWW contract', () => {
   it.each(lww.cases)('judges $name as $verdict', ({ stored, incoming, deleted, verdict }) => {
@@ -56,6 +67,16 @@ describe('the message contract', () => {
   it('speaks the version the examples are written in', () => {
     expect(messages.client.hello.protocolVersion).toBe(PROTOCOL_VERSION);
     expect(messages.server.welcome.protocolVersion).toBe(PROTOCOL_VERSION);
+    expect(messages.server.welcomeWithVoice.protocolVersion).toBe(PROTOCOL_VERSION);
+  });
+
+  it('gives each transcription example a reason the server can give, in a language it takes', () => {
+    const { transcription, transcriptionStopped, transcriptionRefused, welcomeWithVoice } = messages.server;
+
+    expect(TRANSCRIPTION_STOPS).toContain(transcriptionStopped.stopped);
+    expect(TRANSCRIPTION_REFUSALS).toContain(transcriptionRefused.refused);
+    for (const { language } of [transcription, transcriptionStopped, welcomeWithVoice.voice.transcription])
+      expect(language).toMatch(TRANSCRIPTION_LANGUAGE);
   });
 });
 
@@ -66,6 +87,12 @@ describe('the event contract', () => {
     expect(events.rollRejectReasons).toEqual([...ROLL_REJECT_REASONS]);
     expect(ROLE_REJECT_REASONS).toContain(events.roleRejected.reason);
     expect(ROLL_REJECT_REASONS).toContain(events.rollRejected.reason);
+    expect(events.transcriptionRefusals).toEqual([...TRANSCRIPTION_REFUSALS]);
+    expect(events.transcriptionStops).toEqual([...TRANSCRIPTION_STOPS]);
+  });
+
+  it('marks a transcribed line with the peer id of the seat that said it', () => {
+    expect(events.transcriptionLine.syncData.attributes[TRANSCRIPTION_FIELD]).toMatch(protocol.ROOM_PEER_ID_PATTERN);
   });
 
   it.each(Object.entries(events.rollRequests))('rolls the request %s', (_name, request) => {
@@ -122,4 +149,70 @@ describe('the visibility contract', () => {
     const seer = visibility.viewers[viewer as keyof typeof visibility.viewers] as Viewer;
     expect(viewKind(identifier, seer, (id) => entries.get(id) ?? null)).toBe(kind);
   });
+});
+
+describe('the write contract', () => {
+  type Case = (typeof writes.cases)[number] & { after?: ObjectContext; delete?: string; correctedTo?: ObjectContext };
+  const viewers = writes.viewers as Record<string, Viewer>;
+
+  /** The events the server sent back to the writer for that identifier. */
+  const answersTo = (conn: FakeConn, identifier: string) =>
+    conn
+      .of('data')
+      .flatMap((message) => message.events)
+      .filter((event) => {
+        const data = event.data as { identifier?: unknown } | string;
+        return (typeof data === 'string' ? data : data.identifier) === identifier;
+      });
+
+  it.each(writes.cases as Case[])('$expect: $name', (contract) => {
+    const host = new FakeHost();
+    const seats = Object.fromEntries(
+      Object.entries(viewers).map(([name, viewer]) => [name, host.join(name, viewer.role, viewer.userId)])
+    );
+    const placed = [
+      ...(contract.config ? [{ ...configOf(contract.config) }] : []),
+      ...(contract.before as ObjectContext[]),
+    ];
+    host.emit(
+      seats.gm,
+      placed.map((data) => ({ eventName: SyncEvent.UPDATE, data }))
+    );
+    const writer = seats[contract.by];
+    writer.received.length = 0;
+    const identifier = contract.after?.identifier ?? (contract.delete as string);
+    const stored = host.objects.get(identifier);
+
+    host.emit(writer, [
+      contract.after
+        ? { eventName: SyncEvent.UPDATE, data: contract.after }
+        : { eventName: SyncEvent.DELETE, data: { identifier } },
+    ]);
+
+    const answers = answersTo(writer, identifier);
+    const now = host.objects.get(identifier);
+    if (contract.expect === 'accept') {
+      expect(answers).toEqual([]);
+      expect(now).toEqual(contract.after ?? null);
+    } else if (contract.expect === 'corrected') {
+      expect(answers).toEqual([
+        { eventName: AuthorityEvent.AUTHORITATIVE, data: contract.correctedTo, sendFrom: AUTHORITY_PEER_ID },
+      ]);
+      expect(now).toEqual(contract.correctedTo);
+    } else {
+      expect(answers.map((answer) => answer.eventName)).toEqual([
+        stored ? AuthorityEvent.AUTHORITATIVE : AuthorityEvent.WITHDRAW,
+      ]);
+      expect(now).toEqual(stored);
+    }
+  });
+});
+
+/** The room's Config with those attributes. */
+const configOf = (attributes: Record<string, unknown>): ObjectContext => ({
+  aliasName: CONFIG_ALIAS,
+  identifier: CONFIG_IDENTIFIER,
+  majorVersion: 1,
+  minorVersion: 0.5,
+  syncData: { attributes },
 });

@@ -1,5 +1,6 @@
 import {
   array,
+  boolean,
   custom,
   finite,
   gtValue,
@@ -19,13 +20,16 @@ import {
   unknown,
   variant,
 } from 'valibot';
+import type { InferOutput } from 'valibot';
 
 import {
   MAX_OBJECT_VERSION,
   MAX_PASSWORD_LENGTH,
+  MAX_ROLL_ALIKE,
   MAX_ROLL_COMMAND_LENGTH,
   MAX_ROLL_TARGET_NAME_LENGTH,
   PEER_ROLES,
+  TRANSCRIPTION_LANGUAGE,
 } from '../../../contracts/protocol.js';
 
 // The client's MessagePack turns undefined into nil, so anything optional also accepts null.
@@ -67,7 +71,16 @@ export const clientMessageSchema = variant('type', [
   object({ type: literal('asset-token') }),
   object({ type: literal('active') }),
   object({ type: literal('seen') }),
+  object({
+    type: literal('transcription'),
+    on: boolean(),
+    tab: nullish(identifierSchema),
+    language: nullish(pipe(string(), regex(TRANSCRIPTION_LANGUAGE))),
+  }),
 ]);
+
+/** A GM's request to change the room's transcription. */
+export type TranscriptionRequest = Extract<InferOutput<typeof clientMessageSchema>, { type: 'transcription' }>;
 
 export const roleRequestSchema = object({ peerId: string(), role: picklist(PEER_ROLES) });
 
@@ -104,10 +117,16 @@ const textSchema = pipe(string(), maxLength(MAX_ROLL_COMMAND_LENGTH));
  */
 const TARGET_SUFFIX = new RegExp(`^ \\[[^\\r\\n\\[\\]→]{1,${MAX_ROLL_TARGET_NAME_LENGTH}}\\]$`);
 
-export const rollRequestSchema = object({
+/** What each line of a roll request holds: the result line, the command, and the target. */
+const rollLineEntries = {
   message: objectContextSchema,
   command: textSchema,
+  suffix: nullish(pipe(string(), regex(TARGET_SUFFIX))),
+};
+
+export const rollRequestSchema = object({
+  ...rollLineEntries,
   gameSystem: pipe(string(), maxLength(128)),
   speaker: textSchema,
-  suffix: nullish(pipe(string(), regex(TARGET_SUFFIX))),
+  alike: nullish(pipe(array(object(rollLineEntries)), maxLength(MAX_ROLL_ALIKE))),
 });

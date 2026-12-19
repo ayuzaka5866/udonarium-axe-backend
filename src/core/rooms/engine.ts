@@ -8,19 +8,26 @@ import {
   AUTHORITY_ONLY_EVENTS,
   AUTHORITY_PEER_ID,
   AuthorityEvent,
+  CARD_STACK_ALIAS,
   CATALOG_BATCH,
   CHAT_MESSAGE_ALIAS,
+  CHAT_REACTION_ALIAS,
   CHAT_TAB_ALIAS,
   CHAT_TAB_LIST_IDENTIFIER,
   CLOSE_CODE,
+  CONFIG_IDENTIFIER,
+  DEFAULT_TRANSCRIPTION_LANGUAGE,
   DICE_BOT_SENDER,
   MAX_MEMBERS,
+  MAX_ROLL_ALIKE,
   MAX_ROLLS_PER_WINDOW,
   MAX_VERSION_STEP,
   PEER_CURSOR_ALIAS,
   PROTOCOL_VERSION,
   SERVER_ROLL_FIELD,
+  SPEAK_AS_NAME,
   SyncEvent,
+  TRANSCRIPTION_FIELD,
   judgeUpdate,
 } from '../../../contracts/protocol.js';
 import type {
@@ -32,8 +39,12 @@ import type {
   RoleRejectReason,
   RollRejectReason,
   ServerMessage,
+  TranscriptionRefusal,
+  TranscriptionState,
+  TranscriptionStop,
+  VoiceWelcome,
 } from '../../../contracts/protocol.js';
-import { ASSET_TOKEN_SECONDS, INVITE_SECONDS, readToken, signToken } from '../auth/tokens.js';
+import { ASSET_TOKEN_SECONDS, INVITE_SECONDS, VOICE_TOKEN_SECONDS, readToken, signToken } from '../auth/tokens.js';
 import {
   deletesRecord,
   isRecordKind,
@@ -41,11 +52,13 @@ import {
   playerMayWriteRecord,
   takesRecordIdentifier,
 } from './asset-records.js';
-import { rollLine } from '../dice/roll.js';
+import { SharedFaces, rollLine } from '../dice/roll.js';
+import type { Rolled } from '../dice/roll.js';
 import { BanList, barredBy } from '../moderation/bans.js';
+import type { VoiceAllowance } from '../moderation/bans.js';
 import { decodeFrame, encodeFrame } from './codec.js';
 import { UPLOADER_ROLES, seatedAs } from './host.js';
-import type { RoomHost, RoomStore, Seat } from './host.js';
+import type { RoomHost, RoomStore, Seat, VoiceRoom } from './host.js';
 import {
   FLUSH_DELAY_MS,
   FLUSH_TALLY_MS,
@@ -75,41 +88,79 @@ import {
   roleRequestSchema,
   rollRequestSchema,
 } from './messages.js';
+import type { TranscriptionRequest } from './messages.js';
 import type { StoredEntry } from './object-index.js';
 import { attributesOf, withAttributes } from './objects.js';
 import { verifyPassword } from './password.js';
 import {
   GAME_MASTER_KINDS,
-  RESERVED_USER_IDS,
   ROLLED_ATTRIBUTES,
   ROLLED_GM_ATTRIBUTES,
   ROLLED_PLACE,
   fitsIndex,
   fromAuthority,
+  holdsPlayLimits,
   indexFraction,
   isDisclosureOf,
   isHello,
+  isReservedUserId,
   isSamePerson,
+  keepPlayLimits,
+  keepTranscriptionMark,
   mayChangeView,
   mayClaimPeerId,
+  mayRehold,
+  mayRemovePiece,
   memberOf,
   movesTab,
   neutralRollAttributes,
   notLongAgo,
+  onlyTakesStamps,
+  ownsReaction,
+  playLimitsOf,
+  reactorOf,
+  stampsWithin,
 } from './rules.js';
-import { MAX_DEPTH, delivered, describe, looser, maskedMinor, unmasked, viewFor, viewKind } from './visibility.js';
+import type { PlayLimits } from './rules.js';
+import {
+  MAX_DEPTH,
+  concealedOnPath,
+  delivered,
+  describe,
+  keeperOf,
+  looser,
+  maskedMinor,
+  unmasked,
+  unshelled,
+  viewFor,
+  viewKind,
+} from './visibility.js';
 import type { Lookup, ViewKind, Viewer } from './visibility.js';
 
 type Reply = (eventName: string, data: unknown) => void;
-
-/** The alias of a deck, whose cards keep their faces from everyone. */
-const CARD_STACK_ALIAS = 'card-stack';
 
 /** What the deck check reads of an index row: what the object is, where it sits and how it is seen. */
 type DeckRow = Pick<StoredEntry, 'alias' | 'parent' | 'view'>;
 
 /** Adds one event to the bundle for one receiver. */
 type Push<C> = (conn: C, event: EventContext) => void;
+
+/** Tells whoever asked that the result line asked for under `identifier` was not rolled, and why. */
+const rollRejected = (identifier: string, reason: RollRejectReason): EventContext =>
+  fromAuthority(AuthorityEvent.ROLL_REJECTED, { identifier, reason });
+
+/**
+ * The identifiers of the result lines a roll request that cannot be read asks for, as far as they
+ * can be read: that of its own line, and those of the first MAX_ROLL_ALIKE lines of its alike.
+ */
+const askedIdentifiers = (data: unknown): string[] => {
+  const request = data as { message?: unknown; alike?: unknown } | null;
+  const alike = request?.alike;
+  const others: unknown[] = Array.isArray(alike) ? alike.slice(0, MAX_ROLL_ALIKE) : [];
+  return [request?.message, ...others.map((line) => (line as { message?: unknown } | null)?.message)]
+    .map((message) => (message as { identifier?: unknown } | null | undefined)?.identifier)
+    .filter((identifier): identifier is string => typeof identifier === 'string');
+};
 
 /**
  * Relay and sync for one room. It reads what comes in on the connections of those in the room,
@@ -187,7 +238,15 @@ export class RoomEngine<C extends object> {
    */
   private pendingWriters = new Map<string, string>();
 
+  /** The room settings in Config, read when first needed and again each time Config is written. */
+  private limits: PlayLimits | null = null;
+
   constructor(private readonly host: RoomHost<C>) {}
+
+  private get playLimits(): PlayLimits {
+    this.limits ??= playLimitsOf(this.store.get(CONFIG_IDENTIFIER));
+    return this.limits;
+  }
 
   private get store(): RoomStore {
     return this.host.store();
@@ -212,14 +271,18 @@ export class RoomEngine<C extends object> {
 
   /**
    * The room has been deleted, so sends room-deleted to those in it and then closes them. They are
-   * not treated as having left (there is nobody left to tell, and no room left to write it in).
+   * not treated as having left (there is nobody left to tell, and no room left to write it in), but
+   * they are hung up from the voice call.
    */
   closeAll(): void {
     for (const conn of this.host.connections()) {
       if (this.gone.has(conn) || this.refused.has(conn)) continue;
       this.refused.add(conn);
       const seat = this.host.seatOf(conn);
-      if (seat) this.host.setSeat(conn, { ...seat, closed: true });
+      if (seat) {
+        this.host.setSeat(conn, { ...seat, closed: true });
+        this.host.voice()?.hangUp(seat.peerId);
+      }
       this.post(conn, { type: 'error', code: 'room-deleted', protocolVersion: PROTOCOL_VERSION });
       this.host.close(conn, CLOSE_CODE, 'room-deleted');
     }
@@ -315,6 +378,187 @@ export class RoomEngine<C extends object> {
     if (this.host.wiping() || !this.host.room()) return 'room-not-found';
     if (this.seatedAs(userId, ['gm'])) return 'ok';
     return this.seatedAs(userId, UPLOADER_ROLES) && this.addedBy(assetId) === userId ? 'ok' : 'not-game-master';
+  }
+
+  /**
+   * The role of the seat with that peer id in the room now, held by that person when userId is given,
+   * for the voice routes. Null when it is not there.
+   */
+  roleOfPeer(peerId: string, userId?: string): PeerRole | null {
+    if (this.host.wiping() || !this.host.room()) return null;
+    const seat = this.seats().find((each) => each.seat.peerId === peerId)?.seat;
+    return seat && (userId === undefined || seat.userId === userId) ? seat.role : null;
+  }
+
+  // ---- The voice call ----
+
+  /**
+   * The voice call the room has: none where the room server carries none or the operator has stopped
+   * it, and no transcription where it does not transcribe or the operator has stopped that. Hanging up
+   * and silencing seats go by the call the room server carries, so that nothing is left open.
+   */
+  private voice(): VoiceRoom | null {
+    const voice = this.host.voice();
+    if (!voice) return null;
+    const allowed = this.host.voiceAllowance();
+    if (!allowed.call) return null;
+    return allowed.transcription ? voice : { ...voice, transcription: () => null };
+  }
+
+  /**
+   * Goes by what the operator now lets the room use of the voice call, heard from the dashboard or
+   * with a hello. Where that changes what the room has, a call stopped hangs up every seat, a
+   * transcription stopped is turned off, and everyone is told the call as it now stands
+   * (VoiceMessage). Nothing is kept on a room server that carries no call, or once the room is gone.
+   */
+  allowVoice(allowance: VoiceAllowance): void {
+    const carried = this.host.voice();
+    if (!carried || this.host.wiping() || !this.host.room()) return;
+    const kept = this.host.voiceAllowance();
+    if (kept.call === allowance.call && kept.transcription === allowance.transcription) return;
+    const before = this.voice();
+    const transcription = before?.transcription() ?? null;
+    this.host.setVoiceAllowance(allowance);
+    const after = this.voice();
+    const transcribes = !!after?.transcription();
+    if (!!before === !!after && !!transcription === transcribes) return;
+    if (!after) for (const { seat } of this.seats()) carried.hangUp(seat.peerId);
+    if (transcription && !transcribes) {
+      const state = transcription.state();
+      if (state.on) transcription.set({ ...state, on: false });
+    }
+    for (const { conn, seat } of this.seats()) this.post(conn, { type: 'voice', ...this.voiceFor(seat, true) });
+  }
+
+  /**
+   * The key to the voice routes for a seat, with the room's transcription in welcome. None on a room
+   * server that carries no call, or that has no login to sign it with, or while the operator has
+   * stopped the call.
+   */
+  private voiceFor(seat: Seat, welcome: boolean): { voice?: VoiceWelcome } {
+    const voice = this.voice();
+    const secret = this.host.sessionSecret();
+    if (!voice || !secret) return {};
+    const token = signToken<'voice'>(
+      { aud: 'voice', room: seat.roomKey, peer: seat.peerId, uid: seat.userId, role: seat.role },
+      VOICE_TOKEN_SECONDS,
+      secret
+    );
+    const transcription = welcome ? voice.transcription()?.state() : undefined;
+    return {
+      voice: { token, expiresAt: Date.now() + VOICE_TOKEN_SECONDS * 1000, ...(transcription ? { transcription } : {}) },
+    };
+  }
+
+  /**
+   * A GM turns the room's transcription on or off, or changes its tab or language. Everyone hears of
+   * the change; a refusal goes to the one who asked alone, with the state as it stands.
+   */
+  private transcribe(conn: C, seat: Seat, request: TranscriptionRequest): void {
+    const transcription = this.voice()?.transcription() ?? null;
+    const current = transcription?.state() ?? { on: false, tab: '', language: DEFAULT_TRANSCRIPTION_LANGUAGE };
+    const refuse = (refused: TranscriptionRefusal) => this.post(conn, { type: 'transcription', ...current, refused });
+    if (seat.role !== 'gm') return refuse('not-game-master');
+    if (!transcription) return refuse('unavailable');
+    // Turning it off always goes through, so that it can be stopped though its tab was deleted
+    // meanwhile: a tab named then that is not right under the tab list is left as it was.
+    const named = request.tab ?? null;
+    const tab = named !== null && (request.on || this.isListedTab(named)) ? named : current.tab;
+    if (request.on && !this.isListedTab(tab)) return refuse('invalid');
+    if (request.on && transcription.spent()) return refuse('limit');
+    const state: TranscriptionState = { on: request.on, tab, language: request.language ?? current.language };
+    transcription.set(state);
+    this.broadcast(undefined, { type: 'transcription', ...state, by: seat.peerId });
+  }
+
+  /** The room server turns the transcription off by itself, and tells everyone why. */
+  stopTranscription(stopped: TranscriptionStop): void {
+    const transcription = this.voice()?.transcription();
+    if (!transcription) return;
+    const current = transcription.state();
+    if (!current.on) return;
+    const state = { ...current, on: false };
+    transcription.set(state);
+    this.broadcast(undefined, { type: 'transcription', ...state, stopped });
+  }
+
+  /**
+   * Writes what a seat said as a line in the transcription's tab, as the seat would have typed it,
+   * under its name or that of the character it speaks as, at the time the speech ended. Nothing is
+   * written once the transcription is off, the seat has left (or become a guest), or the room holds
+   * as many objects as it may; when the tab is gone, the transcription stops.
+   */
+  transcribed(peerId: string, text: string, endedAt: number): void {
+    const state = this.voice()?.transcription()?.state();
+    const seat = this.seats().find((each) => each.seat.peerId === peerId)?.seat;
+    if (!state?.on || !seat || seat.role === 'guest' || this.host.wiping()) return;
+    if (this.store.size >= MAX_OBJECTS) return;
+    if (!this.isListedTab(state.tab)) return this.stopTranscription('tab-gone');
+    const line: ObjectContext = {
+      aliasName: CHAT_MESSAGE_ALIAS,
+      identifier: crypto.randomUUID(),
+      majorVersion: 1,
+      minorVersion: Math.random(),
+      syncData: {
+        parentIdentifier: state.tab,
+        majorIndex: 0,
+        minorIndex: Math.random(),
+        value: text,
+        attributes: {
+          from: seat.userId,
+          to: '',
+          ...this.speakerOf(seat),
+          tag: '',
+          timestamp: endedAt,
+          senderRole: seat.role,
+          [TRANSCRIPTION_FIELD]: peerId,
+        },
+      },
+    };
+    this.store.put(line, null);
+    this.handOutRolled([line]);
+  }
+
+  /**
+   * The name and picture a seat's lines go under: its cursor's, or those of the character its
+   * voiceSpeakAs names, when the seat sees that character whole.
+   */
+  private speakerOf(seat: Seat): { name: string; imageIdentifier: string } {
+    const cursor = this.store
+      .ownedBy(seat.peerId)
+      .map((identifier) => this.store.get(identifier))
+      .find((context) => context?.aliasName === PEER_CURSOR_ALIAS);
+    const said = (value: unknown) => (typeof value === 'string' ? value : '');
+    const own = { name: said(cursor?.syncData.name), imageIdentifier: said(cursor?.syncData.imageIdentifier) };
+    const character = said(cursor?.syncData.voiceSpeakAs);
+    if (character === '' || character === SPEAK_AS_NAME) return own;
+    if (this.store.lookup(character)?.alias !== 'character' || this.kindOf(character, seat) !== 'full') return own;
+    const name = this.dataValueOf(character, ['common', 'name']);
+    if (name === null) return own;
+    return { name, imageIdentifier: this.dataValueOf(character, ['image', 'imageIdentifier']) ?? '' };
+  }
+
+  /**
+   * The value of the data element at that path under an object (the root data element left out of the
+   * path). Null when there is none.
+   */
+  private dataValueOf(owner: string, path: readonly string[]): string | null {
+    for (const identifier of this.store.descendantsOf(owner)) {
+      const names: string[] = [];
+      let at = identifier;
+      while (at !== owner) {
+        const entry = this.store.lookup(at);
+        // What is not a data element (such as a character's chat palette) is not looked into.
+        if (entry?.view?.kind !== 'data') break;
+        names.push(entry.view.name);
+        at = entry.parent;
+      }
+      // Under a character seen whole, every data element is seen whole too.
+      if (at !== owner || names.slice(0, -1).reverse().join('/') !== path.join('/')) continue;
+      const value = this.store.get(identifier)?.syncData.value;
+      return typeof value === 'string' ? value : String(value ?? '');
+    }
+    return null;
   }
 
   /** Whom the room's record says added the asset, or null when it has none or it names nobody. */
@@ -418,6 +662,7 @@ export class RoomEngine<C extends object> {
         ...this.assetTokenFor(seat, 'expiresAt'),
         role: seat.role,
         ...this.keptRoleOf(seat),
+        ...this.voiceFor(seat, false),
       });
     } else if (received.type === 'active') {
       this.host.setSeat(conn, { ...seat, activeAt: Date.now() });
@@ -427,6 +672,8 @@ export class RoomEngine<C extends object> {
         serverTime: Date.now(),
         members: this.seats(conn).map((other) => ({ peerId: other.seat.peerId, heardAt: this.lastHeard(other) })),
       });
+    } else if (received.type === 'transcription') {
+      this.transcribe(conn, seat, received);
     }
     // A hello after coming in does nothing.
   }
@@ -474,6 +721,8 @@ export class RoomEngine<C extends object> {
         .listed()
         .then(() => this.host.bans())
         .then((bans) => {
+          // A change the room heard from the dashboard while the hello waited is not undone for long.
+          this.allowVoice(bans.voice);
           const seat = this.host.seatOf(conn);
           // A seat closed meanwhile (refused, replaced, the room deleted) is marked refused.
           if (!seat || this.refused.has(conn) || this.gone.has(conn)) return;
@@ -493,6 +742,9 @@ export class RoomEngine<C extends object> {
 
     const room = this.host.room();
     if (!room) return this.refuse(conn, 'room-not-found');
+    // What the operator lets the room use of the call is read with the bans: the room goes by it
+    // before anyone is let in on it, so that a change it did not hear of reaches it here.
+    this.allowVoice(bans.voice);
     if (room.password && !verifyPassword(hello.password ?? '', room.password)) {
       return this.refuse(conn, 'wrong-password');
     }
@@ -523,8 +775,8 @@ export class RoomEngine<C extends object> {
     }
     // The names used as the sender of messages (the dice bot and others) may not be claimed. Such a
     // seat would be taken for the sender of the messages the server rolled, and see secrets and
-    // whispers.
-    if (RESERVED_USER_IDS.has(hello.userId)) return this.refuse(conn, 'bad-message');
+    // whispers. Nor may one that looks like a character's hand, which would see the cards in it.
+    if (isReservedUserId(hello.userId)) return this.refuse(conn, 'bad-message');
     // Nobody may claim someone else's peer id. If they could, they could take the seat while that
     // person was away and lock them out when they came back.
     if (!mayClaimPeerId(hello.userId, hello.peerId)) return this.refuse(conn, 'bad-message');
@@ -702,6 +954,7 @@ export class RoomEngine<C extends object> {
       serverTime: Date.now(),
       ...this.assetTokenFor(seat, 'assetTokenExpiresAt'),
       ...this.uploadPolicy(),
+      ...this.voiceFor(seat, true),
     });
     this.post(conn, { type: 'data', from: AUTHORITY_PEER_ID, events: this.catalogEvents(seat) });
     // While someone is in, the room is checked on rather than deleted.
@@ -755,6 +1008,7 @@ export class RoomEngine<C extends object> {
 
   /** The seat has left. Deletes what was kept only while it was there, and tells the others. */
   private leave(seat: Seat): void {
+    this.host.voice()?.hangUp(seat.peerId);
     this.handedBack.delete(seat.peerId);
     this.toldGone.delete(seat.peerId);
     if (this.store.removeOwnedBy(seat.peerId).length > 0) this.scheduleFlush();
@@ -973,10 +1227,14 @@ export class RoomEngine<C extends object> {
     const seen = this.kindOf(identifier, seat);
     if (seen === 'hidden') return reply(AuthorityEvent.WITHDRAW, { identifier });
     if (seen === 'masked') context = unmasked(context, this.store.get(identifier) as ObjectContext);
+    if (seen === 'shell') context = unshelled(context, this.store.get(identifier) as ObjectContext);
+    // The masked form and the shell are held at a version lower than the real one.
+    const partial = seen === 'masked' || seen === 'shell';
     if (
       existing &&
       seat.role !== 'gm' &&
-      (!mayChangeView(existing.view, describe(context).view, seat) ||
+      (!mayChangeView(existing.view, describe(context).view, seat, this.store.lookup) ||
+        !this.mayRehold(existing, context, seat) ||
         this.uncovers(context, existing, seat) ||
         this.peeksIntoDeck(context, existing) ||
         movesTab(existing, context))
@@ -988,7 +1246,7 @@ export class RoomEngine<C extends object> {
     let owner: string | null = null;
     // Someone who holds the masked form keeps the masked form (the masked version) after the write is
     // taken, so that when it comes into view the difference in version gets it fetched again.
-    let corrected = seen === 'masked';
+    let corrected = partial;
     if (aliasName === PEER_CURSOR_ALIAS) {
       // Only the person a cursor belongs to can write it. Writing someone else's user id into one
       // would turn the whispers and dealt cards meant for that person toward the writer.
@@ -1007,9 +1265,22 @@ export class RoomEngine<C extends object> {
       }
     } else if (seat.role === 'guest' && !this.guestMayWrite(context, seat)) {
       return this.refuseWrite(identifier, seat, reply);
+    } else if (
+      aliasName === CHAT_REACTION_ALIAS &&
+      seat.role !== 'gm' &&
+      !ownsReaction(this.store.get(identifier), context, seat.userId)
+    ) {
+      // Only the GM writes a record of someone else's stamps.
+      return this.refuseWrite(identifier, seat, reply);
+    }
+    if (identifier === CONFIG_IDENTIFIER && seat.role !== 'gm') {
+      const kept = keepPlayLimits(context, this.store.get(identifier));
+      corrected ||= kept !== context;
+      context = kept;
     }
     if (aliasName === CHAT_MESSAGE_ALIAS) {
-      const kept = this.keepRolledFields(context, seat);
+      const rolled = this.keepRolledFields(context, seat);
+      const kept = keepTranscriptionMark(rolled, this.store.get(identifier));
       corrected ||= kept !== context;
       context = kept;
     }
@@ -1024,11 +1295,11 @@ export class RoomEngine<C extends object> {
       // What has no view yet (its parent has not come) cannot have its contents sent back, so it is
       // taken back from the sender.
       if (!view) return this.refuseWrite(identifier, seat, reply);
-      // The masked form carries a version lower than the real one, so it can be lower than the
-      // sender's. An UPDATE would then be thrown away and the losing change would stay on that
+      // The masked form and the shell carry a version lower than the real one, so it can be lower
+      // than the sender's. An UPDATE would then be thrown away and the losing change would stay on that
       // person's screen alone, so it is made to replace whatever the version.
-      reply(seen === 'masked' ? AuthorityEvent.AUTHORITATIVE : SyncEvent.UPDATE, view);
-      if (seen === 'masked') this.noteHandedBack(seat.peerId, identifier);
+      reply(partial ? AuthorityEvent.AUTHORITATIVE : SyncEvent.UPDATE, view);
+      if (partial) this.noteHandedBack(seat.peerId, identifier);
     } else if (verdict === 'deleted') {
       reply(SyncEvent.DELETE, { aliasName, identifier });
     } else if (verdict === 'accept') {
@@ -1036,6 +1307,8 @@ export class RoomEngine<C extends object> {
       if (owner !== null && !existing) this.dropCursors(this.store.removeOwnedBy(seat.peerId), sender);
       const before = this.store.lookup(identifier);
       this.store.put(context, owner);
+      // The settings are read again from the Config just written.
+      if (identifier === CONFIG_IDENTIFIER) this.limits = null;
       const mine = this.kindOf(identifier, seat);
       if (mine === 'pending') this.pendingWriters.set(identifier, seat.peerId);
       else this.pendingWriters.delete(identifier);
@@ -1078,7 +1351,9 @@ export class RoomEngine<C extends object> {
     if (entry?.view?.kind !== 'card') return [];
     let holder = lookup(entry.parent);
     for (let depth = 0; holder && depth < MAX_DEPTH; depth++) {
-      if (holder.alias === CARD_STACK_ALIAS) return [entry.view.owner, entry.view.hand].filter((seer) => seer !== '');
+      if (holder.alias === CARD_STACK_ALIAS) {
+        return [entry.view.owner, keeperOf(entry.view, lookup)].filter((seer) => seer !== '');
+      }
       holder = lookup(holder.parent);
     }
     return [];
@@ -1107,9 +1382,25 @@ export class RoomEngine<C extends object> {
     // Under a parent not there yet, how it will look once the parent comes is unknown. It is compared
     // as the case that shows the most.
     const eventual = (kind: ViewKind): ViewKind => (kind === 'pending' ? 'full' : kind);
-    return [identifier, ...this.store.dependentsOf(identifier)].some((other) =>
-      looser(eventual(this.kindOf(other, seat, after)), eventual(this.kindOf(other, seat)))
+    const shows = (other: string, concealment: boolean) =>
+      looser(
+        eventual(viewKind(other, seat, after, concealment)),
+        eventual(viewKind(other, seat, this.store.lookup, concealment))
+      );
+    // Anyone may take something out of a stash, as a switch a player presses does. That shows it to
+    // all, so it is let through where nothing over it stays concealed and only the concealing changes.
+    return [identifier, ...this.store.dependentsOf(identifier)].some(
+      (other) => shows(other, true) && (concealedOnPath(other, after) || shows(other, false))
     );
+  }
+
+  /**
+   * Whether the write keeps to how a player held to their own pieces (_plOwnPiecesOnly) may change a
+   * character's owner and isNpc. Anyone else, and any other write, keeps to it.
+   */
+  private mayRehold(existing: StoredEntry, context: ObjectContext, seat: Seat): boolean {
+    if (seat.role !== 'pl' || existing.view?.kind !== 'piece' || !this.playLimits.ownPiecesOnly) return true;
+    return mayRehold(existing.view, describe(context).view as typeof existing.view, seat.userId);
   }
 
   /**
@@ -1132,7 +1423,10 @@ export class RoomEngine<C extends object> {
     for (const { conn, seat: other } of this.seats(sender)) {
       const then = before ? this.kindOf(identifier, other, was) : 'hidden';
       const now = this.kindOf(identifier, other);
-      if (delivered(now)) {
+      // Coming to hold the shell, or to hold more than it, replaces what that seat holds whatever the
+      // versions, so that nothing of what was concealed is left there.
+      if (then !== now && (now === 'shell' || then === 'shell')) this.resend(conn, identifier, then, now, push);
+      else if (delivered(now)) {
         push(conn, {
           eventName: SyncEvent.UPDATE,
           data: viewFor(context, now),
@@ -1216,9 +1510,10 @@ export class RoomEngine<C extends object> {
   /**
    * What a guest may write: new messages in tabs where guests may speak too (guestCanSpeak), and
    * rewrites of its own messages. Some messages, such as roll results, have a from that is not the
-   * writer, so a new message may have any from.
+   * writer, so a new message may have any from. Of reactions, its own record, as guestMayReact says.
    */
   private guestMayWrite(context: ObjectContext, seat: Seat): boolean {
+    if (context.aliasName === CHAT_REACTION_ALIAS) return this.guestMayReact(context, seat);
     if (context.aliasName !== CHAT_MESSAGE_ALIAS) return false;
     const tab = this.store.get(String(context.syncData.parentIdentifier));
     if (tab?.aliasName !== CHAT_TAB_ALIAS || attributesOf(tab).guestCanSpeak !== true) return false;
@@ -1226,6 +1521,29 @@ export class RoomEngine<C extends object> {
     if (stored === null) return true;
     const { from, originFrom } = attributesOf(stored);
     return from === seat.userId || originFrom === seat.userId;
+  }
+
+  /**
+   * Whether a guest may write the record of its stamps on a line. While guests may react
+   * (_guestReactions), it may make or rewrite its own for a line that reaches it, one for each line,
+   * with stamps within MAX_REACTION_STAMPS and MAX_REACTION_STAMP_LENGTH. Otherwise it may only take
+   * stamps off its own.
+   */
+  private guestMayReact(context: ObjectContext, seat: Seat): boolean {
+    const stored = this.store.get(context.identifier);
+    if (!ownsReaction(stored, context, seat.userId)) return false;
+    if (!this.playLimits.guestReactions) return stored !== null && onlyTakesStamps(stored, context);
+    const { message } = describe(context).view as { message: string };
+    return (
+      this.store.entryOf(message) !== null &&
+      delivered(this.kindOf(message, seat)) &&
+      stampsWithin(context) &&
+      !this.store
+        .followersOf(message)
+        .some(
+          (other) => other !== context.identifier && reactorOf(this.store.get(other) as ObjectContext) === seat.userId
+        )
+    );
   }
 
   /**
@@ -1293,111 +1611,159 @@ export class RoomEngine<C extends object> {
   }
 
   /**
-   * Rolls the dice, makes the result message and sends it out. Rolls go in the order they were asked
-   * for, and wait for loading only when a system is used for the first time. Does nothing when it is
-   * not a command. A guest can roll only in a tab where it may speak.
-   * The result goes out to those who may see it, in the form they may see (to a whisper's
+   * Rolls the dice, makes the result messages and sends them out: the request's own line, then each
+   * of its alike in turn, with the dice of the lines before it. Rolls go in the order they were
+   * asked for, and wait for loading only when a system is used for the first time. A line that is
+   * not a command is left out. A guest can roll only in a tab where it may speak.
+   * The request is checked whole: when one of its lines does not pass, none is rolled, and each of
+   * them is told why.
+   * The results go out to those who may see them, in the form they may see (to a whisper's
    * addressees, and in the masked form for a secret).
    */
   private requestRoll(data: unknown, seat: Seat, sender: C): void {
     const parsed = safeParse(rollRequestSchema, data);
-    const reject = (identifier: unknown, reason: RollRejectReason) => {
-      if (typeof identifier !== 'string') return;
-      this.post(sender, {
-        type: 'data',
-        from: AUTHORITY_PEER_ID,
-        events: [fromAuthority(AuthorityEvent.ROLL_REJECTED, { identifier, reason })],
-      });
+    const tell = (events: EventContext[]) => {
+      if (events.length > 0) this.post(sender, { type: 'data', from: AUTHORITY_PEER_ID, events });
     };
-    if (!parsed.success) {
-      const message = (data as { message?: { identifier?: unknown } } | null)?.message;
-      return reject(message?.identifier, 'invalid');
-    }
+    const reject = (identifiers: readonly string[], reason: RollRejectReason) =>
+      tell([...new Set(identifiers)].map((identifier) => rollRejected(identifier, reason)));
+    if (!parsed.success) return reject(askedIdentifiers(data), 'invalid');
     const request = parsed.output;
-    const { message } = request;
+    const lines = [request, ...(request.alike ?? [])];
+    const identifiers = lines.map(({ message }) => message.identifier);
+    const taken = (identifier: string) => this.store.entryOf(identifier) !== null || this.store.isDeleted(identifier);
     // When the same one is asked for again (after reconnecting and so on), it has been rolled
-    // already, so nothing is sent back.
-    if (this.store.entryOf(message.identifier) || this.store.isDeleted(message.identifier)) return;
+    // already, so nothing is sent back. A line of it that was left out (not a command) is rolled
+    // again, to be told again.
+    if (identifiers.every(taken)) return;
     if (
-      message.aliasName !== CHAT_MESSAGE_ALIAS ||
-      takesRecordIdentifier(message.identifier, message.aliasName) ||
-      !fitsIndex(message) ||
-      message.majorVersion > MAX_VERSION_STEP ||
-      this.store.size >= MAX_OBJECTS ||
-      !this.isListedTab(String(message.syncData.parentIdentifier ?? ''))
+      new Set(identifiers).size < identifiers.length ||
+      this.store.size + lines.length > MAX_OBJECTS ||
+      !lines.every(({ message }) => this.mayRollInto(message))
     ) {
-      return reject(message.identifier, 'invalid');
+      return reject(identifiers, 'invalid');
     }
-    if (seat.role === 'guest' && !this.guestMayWrite(message, seat)) {
-      return reject(message.identifier, 'not-allowed');
+    if (seat.role === 'guest' && !lines.every(({ message }) => this.guestMayWrite(message, seat))) {
+      return reject(identifiers, 'not-allowed');
     }
     // Rolling is heavy, so how many may be asked for is limited. Those past the limit are not rolled.
-    if (!this.withinRolls(sender)) return reject(message.identifier, 'rate-limited');
-    if (this.pendingRolls >= MAX_PENDING_ROLLS) return reject(message.identifier, 'busy');
+    // A request counts once toward what one connection asks for, as Axe paces its requests, and
+    // each of its lines counts toward what waits in the room.
+    if (!this.withinRolls(sender)) return reject(identifiers, 'rate-limited');
+    if (this.pendingRolls + lines.length > MAX_PENDING_ROLLS) return reject(identifiers, 'busy');
 
-    this.pendingRolls += 1;
+    this.pendingRolls += lines.length;
+    const placed: ObjectContext[] = [];
     this.rollQueue = this.rollQueue
       .then(async () => {
-        // Each roll gives other messages their turn first.
-        await new Promise((resolve) => setTimeout(resolve, 0));
+        const faces = new SharedFaces();
+        const rolls: (Rolled | null)[] = [];
         const started = Date.now();
-        const rolled = await rollLine(request.gameSystem, request.command);
-        // When the room was deleted during the roll, there is nowhere to put the result.
+        for (const line of lines) {
+          // Each roll gives other messages their turn first.
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          rolls.push(await rollLine(request.gameSystem, line.command, faces));
+        }
+        // When the room was deleted during the roll, there is nowhere to put the results.
         if (!this.host.room()) return;
         this.host.record('roll', request.gameSystem, Date.now() - started);
-        // When something with the same identifier was stored during the roll, nothing is made.
-        const taken = this.store.entryOf(message.identifier) || this.store.isDeleted(message.identifier);
-        if (taken) return;
-        if (!rolled) return reject(message.identifier, 'not-a-command');
-        // When the tab was deleted or moved during the roll, there is nowhere to put the result.
-        if (!this.isListedTab(String(message.syncData.parentIdentifier))) return reject(message.identifier, 'invalid');
-        // The text goes in syncData.value, and the rest in attributes, since they are SyncVars of
-        // ChatMessage. Of the place in the order only the fraction within the tab asked for is taken,
-        // and the trimmings and marks the one who asked added are removed.
-        const result = withAttributes(
-          {
-            ...message,
-            syncData: {
-              ...message.syncData,
-              value: `${rolled.text}${request.suffix ?? ''}`,
-              majorIndex: 0,
-              minorIndex: indexFraction(message.syncData.minorIndex),
-              attributes: neutralRollAttributes(attributesOf(message)),
-            },
-          },
-          {
-            dicebot: rolled.dicebot,
-            tag: rolled.secret ? 'system secret' : 'system',
-            name: rolled.secret ? `<Secret-BCDice：${request.speaker}>` : `<BCDice：${request.speaker}>`,
-            from: DICE_BOT_SENDER,
-            originFrom: seat.userId,
-            // The time of the one who asked may not be pushed far into the past to bury the line deep
-            // in the order.
-            timestamp: notLongAgo(attributesOf(message).timestamp),
-            [SERVER_ROLL_FIELD]: true,
+        const refused: EventContext[] = [];
+        try {
+          for (const [index, { message, suffix }] of lines.entries()) {
+            const rolled = rolls[index];
+            // When something with the same identifier was stored during the roll, nothing is made.
+            if (taken(message.identifier)) continue;
+            if (!rolled) {
+              refused.push(rollRejected(message.identifier, 'not-a-command'));
+            } else if (!this.isListedTab(String(message.syncData.parentIdentifier))) {
+              // When the tab was deleted or moved during the roll, there is nowhere to put the result.
+              refused.push(rollRejected(message.identifier, 'invalid'));
+            } else {
+              const result = this.rolledLine(message, rolled, `${rolled.text}${suffix ?? ''}`, request.speaker, seat);
+              this.store.put(result, null);
+              placed.push(result);
+            }
           }
-        );
-        this.store.put(result, null);
-        this.scheduleFlush();
-        for (const { conn, seat: other } of this.seats()) {
-          const view = viewFor(result, this.kindOf(result.identifier, other));
-          if (view) {
-            this.post(conn, {
-              type: 'data',
-              from: AUTHORITY_PEER_ID,
-              events: [fromAuthority(SyncEvent.UPDATE, view)],
-            });
-          }
+        } finally {
+          this.handOutRolled(placed);
         }
+        tell(refused);
       })
       .catch((err: unknown) => {
         console.error('Roll failed:', err);
-        reject(message.identifier, 'failed');
+        const made = new Set(placed.map(({ identifier }) => identifier));
+        reject(
+          identifiers.filter((identifier) => !made.has(identifier)),
+          'failed'
+        );
       })
       .finally(() => {
-        this.pendingRolls -= 1;
+        this.pendingRolls -= lines.length;
       });
     this.host.defer(this.rollQueue);
+  }
+
+  /**
+   * Whether a result line asked for may be rolled into the room: a chat line, of an identifier no
+   * record takes, in the place in the order and of a version Axe gives a new line, in a tab right
+   * under the tab list.
+   */
+  private mayRollInto(message: ObjectContext): boolean {
+    return (
+      message.aliasName === CHAT_MESSAGE_ALIAS &&
+      !takesRecordIdentifier(message.identifier, message.aliasName) &&
+      fitsIndex(message) &&
+      message.majorVersion <= MAX_VERSION_STEP &&
+      this.isListedTab(String(message.syncData.parentIdentifier ?? ''))
+    );
+  }
+
+  /**
+   * The result line asked for, filled in with what was rolled. The text goes in syncData.value, and
+   * the rest in attributes, since they are SyncVars of ChatMessage. Of the place in the order only
+   * the fraction within the tab asked for is taken, and the trimmings and marks the one who asked
+   * added are removed.
+   */
+  private rolledLine(message: ObjectContext, rolled: Rolled, text: string, speaker: string, seat: Seat): ObjectContext {
+    return withAttributes(
+      {
+        ...message,
+        syncData: {
+          ...message.syncData,
+          value: text,
+          majorIndex: 0,
+          minorIndex: indexFraction(message.syncData.minorIndex),
+          attributes: neutralRollAttributes(attributesOf(message)),
+        },
+      },
+      {
+        dicebot: rolled.dicebot,
+        tag: rolled.secret ? 'system secret' : 'system',
+        name: rolled.secret ? `<Secret-BCDice：${speaker}>` : `<BCDice：${speaker}>`,
+        from: DICE_BOT_SENDER,
+        originFrom: seat.userId,
+        // The time of the one who asked may not be pushed far into the past to bury the line deep
+        // in the order.
+        timestamp: notLongAgo(attributesOf(message).timestamp),
+        [SERVER_ROLL_FIELD]: true,
+      }
+    );
+  }
+
+  /**
+   * Sends rolled lines out to everyone in the room, each in the form they may see, in one batch per
+   * seat and in the order they were rolled.
+   */
+  private handOutRolled(results: readonly ObjectContext[]): void {
+    if (results.length === 0) return;
+    this.scheduleFlush();
+    for (const { conn, seat } of this.seats()) {
+      const events = results.flatMap((result) => {
+        const view = viewFor(result, this.kindOf(result.identifier, seat));
+        return view ? [fromAuthority(SyncEvent.UPDATE, view)] : [];
+      });
+      if (events.length > 0) this.post(conn, { type: 'data', from: AUTHORITY_PEER_ID, events });
+    }
   }
 
   /**
@@ -1416,8 +1782,11 @@ export class RoomEngine<C extends object> {
   }
 
   /**
-   * Applies a DELETE to the state. A guest can delete only its own cursor. Nothing may be deleted by
-   * someone who cannot see it, and the GM's scenes and scenario texts by nobody but the GM.
+   * Applies a DELETE to the state. A guest can delete only its own cursor and its own records of
+   * stamps, and nobody but the GM a record of someone else's. Nothing may be deleted by someone who
+   * cannot see it, and the GM's scenes and scenario texts by nobody but the GM. Config is the GM's to
+   * delete while it holds a setting only the GM may change, and with _plOwnPiecesOnly a player
+   * deletes only the characters mayRemovePiece lets them.
    *
    * The descendants of what is deleted are deleted with it. Descendants the sender could not see
    * (such as the face of a face-down card) are not on the sender's side, so no delete for them comes
@@ -1441,9 +1810,14 @@ export class RoomEngine<C extends object> {
     if (GAME_MASTER_KINDS.has(entry?.alias ?? aliasName ?? '') && seat.role !== 'gm')
       return this.refuseWrite(identifier, seat, reply);
     const owner = entry?.owner ?? null;
+    const reaction = entry?.alias === CHAT_REACTION_ALIAS;
+    const ownReaction = reaction && reactorOf(this.store.get(identifier) as ObjectContext) === seat.userId;
+    if (reaction && seat.role !== 'gm' && !ownReaction) return this.refuseWrite(identifier, seat, reply);
     // What is kept only while its person is there (a cursor) can be deleted only by that person.
-    if ((owner !== null || seat.role === 'guest') && owner !== seat.peerId)
+    if ((owner !== null || (seat.role === 'guest' && !ownReaction)) && owner !== seat.peerId)
       return this.refuseWrite(identifier, seat, reply);
+    const config = identifier === CONFIG_IDENTIFIER ? this.store.get(identifier) : null;
+    if (config && seat.role !== 'gm' && holdsPlayLimits(config)) return this.refuseWrite(identifier, seat, reply);
     const kept = this.keptFromDeleting.get(seat.peerId);
     // What cannot be seen has dropped out above, and what is left are descendants with all their
     // parents there, so they have reached the sender. Each delete of them keeps the rest for longer:
@@ -1455,9 +1829,10 @@ export class RoomEngine<C extends object> {
     }
     const doomed = [identifier, ...this.store.descendantsOf(identifier)];
     // Nobody but the GM may delete a result the server rolled, and the same goes for deleting the
-    // whole tab. It is gone from the sender's side already, so everything it can see is sent back.
-    // The lines inside, whose deletes come next, are also kept from being deleted for a while.
-    if (seat.role !== 'gm' && doomed.some((id) => this.isServerRoll(id))) {
+    // whole tab, nor may a player held to their own pieces delete another's. It is gone from the
+    // sender's side already, so everything it can see is sent back. What is inside, whose deletes
+    // come next, is also kept from being deleted for a while.
+    if (seat.role !== 'gm' && doomed.some((id) => this.isServerRoll(id) || this.keepsPiece(id, seat))) {
       for (const id of doomed) {
         if (delivered(this.kindOf(id, seat))) this.refuseWrite(id, seat, reply);
       }
@@ -1473,10 +1848,25 @@ export class RoomEngine<C extends object> {
     // could be deleted without a tombstone by passing it off as a cursor, and it would come back from
     // someone holding an old copy.
     const cursor = entry ? entry.alias === PEER_CURSOR_ALIAS : aliasName === PEER_CURSOR_ALIAS;
+    // The cards in the hands of the characters deleted are nobody's from now on, so their faces are
+    // taken back from whoever saw them as the characters' owner.
+    const pieces = doomed.filter((id) => this.store.entryOf(id)?.view?.kind === 'piece');
+    const was = new Map(pieces.map((id) => [id, this.store.entryOf(id)]));
+    const hands = pieces
+      .flatMap((id) => this.store.followersOf(id))
+      .flatMap((card) => [card, ...this.store.descendantsOf(card)])
+      .filter((id) => !doomed.includes(id));
     for (const id of doomed) {
       this.store.delete(id, !cursor);
       this.pendingWriters.delete(id);
     }
+    if (config) this.limits = null;
+    this.revisit(
+      hands,
+      this.seats(),
+      (id) => (was.has(id) ? (was.get(id) as StoredEntry) : this.store.lookup(id)),
+      push
+    );
     const handed = this.handedBackTo(seat.peerId);
     doomed.forEach((id, index) => {
       if (!handed?.ids.delete(id)) return;
@@ -1499,6 +1889,17 @@ export class RoomEngine<C extends object> {
   private isListedTab(identifier: string): boolean {
     const tab = this.store.entryOf(identifier);
     return tab?.alias === CHAT_TAB_ALIAS && tab.parent === CHAT_TAB_LIST_IDENTIFIER;
+  }
+
+  /** Whether the seat is a player held to their own pieces (_plOwnPiecesOnly), and that is a character it may not delete. */
+  private keepsPiece(identifier: string, seat: Seat): boolean {
+    const view = this.store.entryOf(identifier)?.view;
+    return (
+      seat.role === 'pl' &&
+      view?.kind === 'piece' &&
+      this.playLimits.ownPiecesOnly &&
+      !mayRemovePiece(view, seat.userId)
+    );
   }
 
   private isServerRoll(identifier: string): boolean {
@@ -1618,7 +2019,10 @@ export class RoomEngine<C extends object> {
         ...this.assetTokenFor(other, 'expiresAt'),
         role: other.role,
         ...this.keptRoleOf(other),
+        ...this.voiceFor(other, false),
       });
+      // A guest pushes nothing, so what it pushed as a GM or player is closed.
+      if (role === 'guest') this.host.voice()?.silence(other.peerId);
     }
   }
 
