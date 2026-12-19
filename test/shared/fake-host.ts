@@ -1,12 +1,28 @@
 import { encode } from '@msgpack/msgpack';
 
-import { PROTOCOL_VERSION } from '../../contracts/protocol.js';
-import type { AssetUploadPolicy, ObjectContext, PeerRole, ServerMessage } from '../../contracts/protocol.js';
+import { DEFAULT_TRANSCRIPTION_LANGUAGE, PROTOCOL_VERSION } from '../../contracts/protocol.js';
+import type {
+  AssetUploadPolicy,
+  ObjectContext,
+  PeerRole,
+  ServerMessage,
+  TranscriptionState,
+} from '../../contracts/protocol.js';
 import { ACCESS_TOKEN_SECONDS, signToken } from '../../src/core/auth/tokens.js';
-import { BanList } from '../../src/core/moderation/bans.js';
+import { BanList, VOICE_ALLOWED } from '../../src/core/moderation/bans.js';
+import type { VoiceAllowance } from '../../src/core/moderation/bans.js';
 import { decodeFrame } from '../../src/core/rooms/codec.js';
 import { RoomEngine } from '../../src/core/rooms/engine.js';
-import type { RoleBook, RoomEvent, RoomFacts, RoomHost, RoomStore, Seat } from '../../src/core/rooms/host.js';
+import type {
+  RoleBook,
+  RoomEvent,
+  RoomFacts,
+  RoomHost,
+  RoomStore,
+  RoomTranscription,
+  Seat,
+  VoiceRoom,
+} from '../../src/core/rooms/host.js';
 import { ObjectIndex } from '../../src/core/rooms/object-index.js';
 import type { StoredEntry } from '../../src/core/rooms/object-index.js';
 import { describe } from '../../src/core/rooms/visibility.js';
@@ -201,6 +217,27 @@ export class FakeHost implements RoomHost<FakeConn> {
     this.deferred.push(work);
   }
 
+  /**
+   * The room's call: none by default. A test sets it to a FakeVoice to carry one, with transcription
+   * or without.
+   */
+  calls: FakeVoice | null = null;
+
+  voice(): VoiceRoom | null {
+    return this.calls;
+  }
+
+  /** What the operator lets the room use of the call, as the room last heard. */
+  allowance: VoiceAllowance = VOICE_ALLOWED;
+
+  voiceAllowance(): VoiceAllowance {
+    return this.allowance;
+  }
+
+  setVoiceAllowance(allowance: VoiceAllowance): void {
+    this.allowance = allowance;
+  }
+
   /** Connects, and has the room take the connection. address is the sender's IP address. */
   connect(address?: string): FakeConn {
     const conn = new FakeConn();
@@ -210,10 +247,10 @@ export class FakeHost implements RoomHost<FakeConn> {
     return conn;
   }
 
-  /** Connects, and comes in as `user-<peerId>`, logged in. */
-  join(peerId: string, role: PeerRole = 'pl'): FakeConn {
+  /** Connects, and comes in as `user-<peerId>` (or the user id given), logged in. */
+  join(peerId: string, role: PeerRole = 'pl', userId = `user-${peerId}`): FakeConn {
     const conn = this.connect();
-    this.hello(conn, peerId, role);
+    this.hello(conn, peerId, role, userId);
     return conn;
   }
 
@@ -222,9 +259,8 @@ export class FakeHost implements RoomHost<FakeConn> {
     this.engine.receive(conn, encode({ type: 'auth', accessToken: tokenOf(peerId) }));
   }
 
-  /** Sends hello as `user-<peerId>`, logged in. */
-  hello(conn: FakeConn, peerId: string, role: PeerRole = 'pl'): void {
-    const userId = `user-${peerId}`;
+  /** Sends hello as `user-<peerId>` (or the user id given), logged in. */
+  hello(conn: FakeConn, peerId: string, role: PeerRole = 'pl', userId = `user-${peerId}`): void {
     this.roleMap.set(userId, role);
     this.engine.receive(
       conn,
@@ -233,7 +269,7 @@ export class FakeHost implements RoomHost<FakeConn> {
         protocolVersion: PROTOCOL_VERSION,
         peerId,
         userId,
-        accessToken: tokenOf(peerId),
+        accessToken: tokenOf(peerId, userId),
       })
     );
   }
@@ -244,10 +280,42 @@ export class FakeHost implements RoomHost<FakeConn> {
   }
 }
 
-/** An access token for `user-<peerId>`, good for ACCESS_TOKEN_SECONDS from now. */
-const tokenOf = (peerId: string) =>
+/** An access token for `user-<peerId>` (or the user id given), good for ACCESS_TOKEN_SECONDS from now. */
+const tokenOf = (peerId: string, userId = `user-${peerId}`) =>
   signToken<'access'>(
-    { aud: 'access', sub: `discord:${peerId}`, uid: `user-${peerId}`, name: peerId },
+    { aud: 'access', sub: `discord:${peerId}`, uid: userId, name: peerId },
     ACCESS_TOKEN_SECONDS,
     SECRET
   );
+
+/** A voice call in memory: the transcription as it was set, and the seats silenced and hung up. */
+export class FakeVoice implements VoiceRoom {
+  /** The room's transcription. Null for a room server that cannot transcribe. */
+  state: TranscriptionState | null = { on: false, tab: '', language: DEFAULT_TRANSCRIPTION_LANGUAGE };
+  spent = false;
+  readonly silenced: string[] = [];
+  readonly hungUp: string[] = [];
+
+  constructor(transcribes = true) {
+    if (!transcribes) this.state = null;
+  }
+
+  transcription(): RoomTranscription | null {
+    if (!this.state) return null;
+    return {
+      state: () => this.state as TranscriptionState,
+      spent: () => this.spent,
+      set: (state) => {
+        this.state = state;
+      },
+    };
+  }
+
+  silence(peerId: string): void {
+    this.silenced.push(peerId);
+  }
+
+  hangUp(peerId: string): void {
+    this.hungUp.push(peerId);
+  }
+}

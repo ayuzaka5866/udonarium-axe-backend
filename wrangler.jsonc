@@ -12,7 +12,7 @@
   // Keeps each room's pictures and sounds under their SHA-256 names, and deletes them with the room.
   // No bucket name is written, so that the first deploy creates `<Worker name>-assets`. However many
   // are put on one account, each Worker gets a bucket of its own.
-  "r2_buckets": [{ "binding": "ASSETS","bucket_name": "udonarium-axe-backend","preview_bucket_name": "udonarium-axe-backend" }],
+  "r2_buckets": [{ "binding": "ASSETS", "bucket_name": "udonarium-axe-backend", "preview_bucket_name": "udonarium-axe-backend" }],
   // One Durable Object for each room, one that holds the room list, one for each account, and one that
   // keeps the operator's bans and what happened. All keep their data in SQLite.
   "durable_objects": {
@@ -23,6 +23,9 @@
       { "name": "MODERATION", "class_name": "ModerationDurableObject" },
     ],
   },
+  // Workers AI, which turns the call's speech into text (only with TRANSCRIPTION_MINUTES_PER_DAY set).
+  // It is billed only for what it hears.
+  "ai": { "binding": "AI", "remote": true },
   // Where what happens in rooms is written. The dataset is created by the first write. Workers on the
   // same account share it, so each write carries the Worker's host name to tell them apart.
   "analytics_engine_datasets": [{ "binding": "METRICS", "dataset": "udonarium_axe_rooms" }],

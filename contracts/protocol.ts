@@ -11,8 +11,11 @@
  * A text frame is used only to check that the connection is alive (`ping` is answered with `pong`).
  */
 
-/** Raised when an envelope changes shape. The server refuses a hello of another version with protocol-mismatch. */
-export const PROTOCOL_VERSION = 7;
+/**
+ * Raised when an envelope changes shape, or when what the server shows or lets be written changes.
+ * The server refuses a hello of another version with protocol-mismatch.
+ */
+export const PROTOCOL_VERSION = 10;
 
 /**
  * The room server's own peer id. It has a shape that cannot clash with a client's id.
@@ -194,6 +197,20 @@ export interface SeenRequest {
   type: 'seen';
 }
 
+/**
+ * A GM turns the room's transcription on or off, and chooses where its lines go and in which language
+ * they are heard (TranscriptionState). Only a GM may; anyone else is answered with refused. Turning it
+ * on takes `tab`, a tab right under the tab list, or the one set before; `language` stays as it was
+ * when left out. Everyone in the room is told of the change with TranscriptionMessage, the GM who
+ * asked included.
+ */
+export interface TranscriptionRequest {
+  type: 'transcription';
+  on: boolean;
+  tab?: string;
+  language?: string;
+}
+
 export type ClientMessage =
   | HelloMessage
   | SendMessage
@@ -202,7 +219,8 @@ export type ClientMessage =
   | AuthMessage
   | AssetTokenRequest
   | ActiveMessage
-  | SeenRequest;
+  | SeenRequest
+  | TranscriptionRequest;
 
 // ---- server to client ----
 
@@ -239,6 +257,11 @@ export interface WelcomeMessage {
    * A client ignores fields it does not know.
    */
   assetUpload?: AssetUploadPolicy;
+  /**
+   * The voice call, on a room server that carries one (one with the Realtime SFU's app set). Missing
+   * where there is none, or while the operator has stopped it (VoiceMessage): Axe then shows no call.
+   */
+  voice?: VoiceWelcome;
 }
 
 /**
@@ -317,6 +340,12 @@ export interface AssetTokenMessage {
   role: PeerRole;
   /** The role the room keeps for someone logged in, as in welcome. */
   keptRole?: PeerRole;
+  /**
+   * A new key to the voice routes, for the role now, on a room server that carries the voice call. It
+   * takes the place of the one from welcome or the last asset-token. Missing while the operator has
+   * stopped the call: whether the call is shown goes by welcome and VoiceMessage alone.
+   */
+  voice?: VoiceToken;
 }
 
 /** When the server last heard from someone in the room. */
@@ -399,6 +428,8 @@ export type ServerMessage =
   | InviteMessage
   | AssetTokenMessage
   | SeenMessage
+  | TranscriptionMessage
+  | VoiceMessage
   | ErrorMessage;
 
 /** The WebSocket close code the server closes with. */
@@ -412,6 +443,233 @@ export const CLOSE_CODE = 4000;
  */
 export const COME_BACK_CODE = 1012;
 export const COME_BACK_REASONS = ['rotate', 'moved'] as const;
+
+// ---- the voice call ----
+
+/**
+ * The key to the room's voice routes (VOICE_PATH), which a room server that carries the voice call
+ * hands out. It goes in Authorization: Bearer on every request to them, and names the room, the seat
+ * (its peer id and user id) and its role. It runs out VOICE_TOKEN_SECONDS after it was made. A new one
+ * comes with every asset-token, whether asked for or sent on a change of role, so Axe swaps it in
+ * when it swaps the asset token.
+ */
+export interface VoiceToken {
+  token: string;
+  /** When token stops working (Unix milliseconds). */
+  expiresAt: number;
+}
+
+/** The voice call in welcome. */
+export interface VoiceWelcome extends VoiceToken {
+  /**
+   * The room's transcription. Missing where this room server does not transcribe (it is given no
+   * minutes a day for it, or, on the Vercel version, no Workers AI keys), or while the operator has
+   * stopped it: Axe then shows no transcription.
+   */
+  transcription?: TranscriptionState;
+}
+
+/**
+ * The voice call as it now stands, after the operator allowed or stopped the call or its
+ * transcription from the dashboard. It goes to everyone in the room, each with a key of their own,
+ * and to a room the news did not reach, when someone next comes in. voice is as in welcome.
+ *
+ * - Missing: the call is stopped. The room server has closed the tracks of the room's seats and
+ *   stopped their sessions hearing the call, so Axe leaves the call and shows none
+ * - Without transcription: the transcription is stopped, and turned off where it was on. Axe stops
+ *   sending speech and shows no transcription
+ * - With both: what was stopped is allowed again, and Axe takes it as it takes welcome's voice (the
+ *   transcription comes off)
+ *
+ * Stopping the call stops its transcription too.
+ */
+export interface VoiceMessage {
+  type: 'voice';
+  voice?: VoiceWelcome;
+}
+
+/**
+ * The room's transcription, which only a GM changes (TranscriptionRequest). While it is on, the Axe of
+ * each GM and player in the call sends what its microphone says to SPEECH_PATH, and the room server
+ * writes it as lines in `tab`.
+ */
+export interface TranscriptionState {
+  on: boolean;
+  /** The tab the lines go in, right under the tab list. Empty until a GM first chooses one. */
+  tab: string;
+  /** The language the speech is heard in: the ISO 639-1 code Whisper takes (TRANSCRIPTION_LANGUAGE). */
+  language: string;
+}
+
+/** The language of a room whose GM has not chosen one. */
+export const DEFAULT_TRANSCRIPTION_LANGUAGE = 'ja';
+
+/** The form of a language a TranscriptionRequest may name (the codes Whisper takes: ja, en, haw, …). */
+export const TRANSCRIPTION_LANGUAGE = /^[a-z]{2,3}$/;
+
+/**
+ * Why a TranscriptionRequest was not done. The answer goes to the one who asked alone.
+ *
+ * - not-game-master: whoever asked is not a GM
+ * - invalid: turning it on, the tab is not one right under the tab list, or there is no tab to turn
+ *   it on with. Turning it off is not refused for its tab: one that is not right under the tab list
+ *   is left as it was. A request with an empty tab, or a language not of the form
+ *   TRANSCRIPTION_LANGUAGE, is a bad message (bad-message), as in fixtures/messages.json
+ * - unavailable: this room server cannot transcribe, or the operator has stopped the transcription
+ * - limit: the room has used up its minutes of transcription for the day (UTC)
+ */
+export const TRANSCRIPTION_REFUSALS = ['not-game-master', 'invalid', 'unavailable', 'limit'] as const;
+export type TranscriptionRefusal = (typeof TRANSCRIPTION_REFUSALS)[number];
+
+/**
+ * Why the room server turned transcription off by itself.
+ *
+ * - limit: the room used up its minutes of transcription for the day (UTC)
+ * - tab-gone: the tab the lines go in was deleted, or moved from under the tab list
+ * - failed: speech could not be turned into text several times in a row (as when the Workers AI free
+ *   allowance for the day has run out on the Free plan)
+ */
+export const TRANSCRIPTION_STOPS = ['limit', 'tab-gone', 'failed'] as const;
+export type TranscriptionStop = (typeof TRANSCRIPTION_STOPS)[number];
+
+/**
+ * The room's transcription as it now stands. It goes to everyone in the room when it changes, and to
+ * the one who asked alone when a TranscriptionRequest is refused (with refused, the state left as it
+ * was).
+ */
+export interface TranscriptionMessage extends TranscriptionState {
+  type: 'transcription';
+  /** The peer id of the GM who changed it. Missing when the room server changed it, or refused a change. */
+  by?: string;
+  /** Why the room server turned it off by itself. */
+  stopped?: TranscriptionStop;
+  /** Why the change asked for was not done. */
+  refused?: TranscriptionRefusal;
+}
+
+/**
+ * The field in attributes of a line the room server wrote from the voice call: the peer id of the
+ * seat that said it. Only the server sets it. It is taken off the lines clients make, and a rewrite
+ * of such a line keeps it as it was stored.
+ *
+ * The line is a chat line in the tab of TranscriptionState, right under the tab list. Its value is
+ * what was said, and its attributes are those of a line the seat typed: from (the seat's user id),
+ * name and imageIdentifier (the seat's PeerCursor name and picture, or those of the character its
+ * voiceSpeakAs names, as they stand when the line is written), senderRole (the seat's role), an empty
+ * tag and to, and timestamp, the endedAt its clip was sent with (SPEECH_PATH). Lines go out as their
+ * clips are heard, which can differ from the order the speech ended: sort them by timestamp.
+ */
+export const TRANSCRIPTION_FIELD = 'transcription';
+
+/**
+ * The value of a seat's PeerCursor voiceSpeakAs under which its lines are written with its own name
+ * (the PeerCursor's name and imageIdentifier). Any other value is the identifier of the character
+ * the lines are written under, with the name and picture of its common/name and image/imageIdentifier
+ * data elements. A character that is not there, or that the seat cannot fully see, counts as name.
+ */
+export const SPEAK_AS_NAME = 'name';
+
+/**
+ * The room's voice routes, under /v1/rooms/:roomKey/. Give partytracks
+ * `<room server>/v1/rooms/<roomKey>/voice` as its prefix, and the voice token in its headers
+ * (Authorization: Bearer). They are the Realtime SFU's routes below /apps/<appId>/, which the room
+ * server passes on after checking them, with the SFU's answers:
+ *
+ * - POST sessions/new
+ * - POST sessions/:sessionId/tracks/new
+ * - PUT sessions/:sessionId/renegotiate
+ * - PUT sessions/:sessionId/tracks/update
+ * - PUT sessions/:sessionId/tracks/close
+ *
+ * The session is the seat's from sessions/new on, and every route but sessions/new takes only a
+ * session of the seat's own. A guest cannot push (tracks/new with location local), and a pull
+ * (location remote) takes only the sessions of seats in the room now. Query strings are not passed
+ * on.
+ *
+ * GET generate-ice-servers answers IceServersResponse. partytracks asks for it without the voice
+ * token, so Axe asks for it itself and gives the answer to partytracks as iceServers.
+ *
+ * While the operator has stopped the call (VoiceMessage), each of them answers 503 voice-unavailable.
+ */
+export const VOICE_PATH = 'voice';
+
+/**
+ * The route a GM's or player's Axe sends its speech to while the room's transcription is on, under
+ * /v1/rooms/:roomKey/: POST, with the voice token in Authorization: Bearer, Content-Type audio/wav and
+ * one clip as the body. A clip is one stretch of speech from the seat's own microphone, unchanged by
+ * any voice effect: a WAV file of PCM (format 1), mono, SPEECH_SAMPLE_RATE Hz, 16-bit little-endian,
+ * MIN_SPEECH_CLIP_MS to MAX_SPEECH_CLIP_MS long and at most MAX_SPEECH_BODY_BYTES in all. The room
+ * server reads its chunks, so chunks besides fmt and data are passed over. The room's minutes a day are
+ * counted from the length of the clip.
+ *
+ * The query parameter SPEECH_ENDED_AT (optional) says when the speech ended, by the server's clock
+ * (Unix milliseconds). The server holds it to no earlier than SPEECH_ENDED_AT_SLACK_MS before the clip
+ * came and no later than when it came, and takes when it came where it is missing or not a number. It
+ * becomes the timestamp of the line (TRANSCRIPTION_FIELD). The name the line goes under is read from
+ * the seat's PeerCursor when it is written.
+ *
+ * The answer is 204 once the clip is heard, whether a line was written or nothing was said in it. Clips
+ * may be sent while others are being heard. A refusal has the body of VoiceRefusal:
+ *
+ * - 401 voice-token-required: the token is missing, has run out or is another room's
+ * - 403 not-seated: the seat the token names is not in the room, held by that person
+ * - 403 not-a-player: the seat is a guest's
+ * - 409 transcription-off: the room's transcription is off
+ * - 429 transcription-limit: the room has used up its minutes for the day (UTC). The server also turns
+ *   the transcription off, with stopped limit
+ * - 429 rate-limited: too many requests from the sender
+ * - 400 invalid-audio: the body is not a clip of the form above, or is too short or too long
+ * - 502 transcription-failed: the speech could not be turned into text. After a few in a row, the
+ *   server turns the transcription off, with stopped failed
+ * - 503 transcription-unavailable: this room server does not transcribe, or the operator has stopped the
+ *   transcription (the call stopping stops it too). For a short while after it is stopped, an instance
+ *   that has not yet heard answers 409 transcription-off instead
+ */
+export const SPEECH_PATH = 'voice/speech';
+
+/** The query parameter of SPEECH_PATH that says when the speech ended. */
+export const SPEECH_ENDED_AT = 'endedAt';
+
+/** How long before a clip came its speech may say it ended (milliseconds). */
+export const SPEECH_ENDED_AT_SLACK_MS = 60_000;
+
+/** The rate of a clip's samples (Hz). */
+export const SPEECH_SAMPLE_RATE = 16_000;
+
+/** The shortest clip SPEECH_PATH takes (milliseconds). */
+export const MIN_SPEECH_CLIP_MS = 500;
+
+/** The longest clip SPEECH_PATH takes (milliseconds). */
+export const MAX_SPEECH_CLIP_MS = 30_000;
+
+/** The largest body SPEECH_PATH takes (bytes): a clip of MAX_SPEECH_CLIP_MS fits well within it. */
+export const MAX_SPEECH_BODY_BYTES = 1024 * 1024;
+
+/** An ICE server, as RTCPeerConnection takes it. */
+export interface IceServer {
+  urls: string[];
+  username?: string;
+  credential?: string;
+}
+
+/**
+ * The answer to GET …/voice/generate-ice-servers: STUN, and TURN where the room server has a TURN
+ * key. The TURN credentials last a day.
+ */
+export interface IceServersResponse {
+  iceServers: IceServer[];
+}
+
+/**
+ * How the voice routes refuse a request: with errorCode and errorDescription, as the Realtime SFU
+ * answers and partytracks reads, and with error, as the room server's other routes answer. The codes
+ * are those of the room server's API (docs/reference/server-api.md).
+ */
+export interface VoiceRefusal {
+  error: string;
+  errorCode: string;
+  errorDescription: string;
+}
 
 // ---- HTTP ----
 
@@ -802,7 +1060,18 @@ export type RoleRejectReason = (typeof ROLE_REJECT_REASONS)[number];
  *
  * - Cards: to those who cannot see the face (when it is face down, they have not peeked at it, and it
  *   is not in their own hand; a GM can see it), image/front, common/name and common/text among the
- *   data elements under the card, and everything under detail, are not sent
+ *   data elements under the card, and everything under detail, are not sent. A card in a character's
+ *   hand (location.name is hand: and CHARACTER_HAND_MARK and the character's identifier) is in the
+ *   hand of the character's owner: nobody's while the character has no owner or has not come
+ * - Concealed things (CONCEALED_PLACE for location.name, or right under a STASH_ALIAS): to anyone but
+ *   GMs and whoever owns it or anything it is under (attributes.owner, whatever the role), only the
+ *   shell is sent (the view shell: syncData keeps parentIdentifier, majorIndex and minorIndex, value
+ *   is empty, and attributes holds only location, with its name and 0 for x and y), and nothing under
+ *   it is sent. A shell written back keeps the stored contents, taking only location.name and
+ *   parentIdentifier from what is sent. Concealed by their place are characters, notes, dice, coins,
+ *   decks, cards on the table, ranges, rulers and effect fields; kept in a stash are blocks, masks,
+ *   floor pictures, lights, whiteboards and sounds of the table. A concealed card is shell even face
+ *   up, but to the one peeking at it (attributes.owner)
  * - Notes (to those who cannot see them, when disclosureMode is gm or selected): common/title and
  *   common/text are sent with their characters turned into █ (spaces stay as they are), and
  *   everything under detail is not sent
@@ -834,6 +1103,55 @@ export const MASKED_CHAT_ATTRIBUTES = [
 /** The kinds of a chat line and of the tab that lines go in. Guests can speak only in tabs with guestCanSpeak. */
 export const CHAT_MESSAGE_ALIAS = 'chat';
 export const CHAT_TAB_ALIAS = 'chat-tab';
+
+/**
+ * The kind of one seat's record of the stamps put on one line (messageIdentifier, userId, userName
+ * and stamps, ids with a space between each, right under syncData). Only the GM writes or deletes a
+ * record of another user id. A guest makes or rewrites one of its own only while the room's
+ * _guestReactions is '1', for a line that reaches it, one record for each line, with at most
+ * MAX_REACTION_STAMPS stamps of at most MAX_REACTION_STAMP_LENGTH characters each. At other times
+ * it may only take stamps off its own record or delete it. A stamp of the room's pictures is
+ * 'image:' and the picture's identifier (the SHA-256 in hex of what was uploaded, or the path or the
+ * URL of one added so), so the length leaves room for that.
+ */
+export const CHAT_REACTION_ALIAS = 'chat-reaction';
+export const MAX_REACTION_STAMPS = 32;
+export const MAX_REACTION_STAMP_LENGTH = 256;
+
+/** The kinds of a character (a piece), of a deck, and of a table's stash. */
+export const CHARACTER_ALIAS = 'character';
+export const CARD_STACK_ALIAS = 'card-stack';
+export const STASH_ALIAS = 'board-stash';
+
+/** The name of the place (location.name) of something the GM has concealed. */
+export const CONCEALED_PLACE = 'concealed';
+
+/**
+ * What a character's hand starts with after hand:, before the character's identifier. A user id
+ * starting with it is refused at hello (bad-message), so that nobody can pass for a character's hand.
+ */
+export const CHARACTER_HAND_MARK = '@';
+
+/**
+ * The room's settings (the Config object) only a GM may change. Each is on only as '1', and off as
+ * anything else or when missing. When anyone else writes Config with a value of these other than the
+ * stored one, the stored one is put back and AUTHORITATIVE_OBJECT comes back (in a new Config, they
+ * are taken out). Anyone else's delete of Config while one is on is refused.
+ *
+ * - _plOwnPiecesOnly: a player may change a character's owner only from themselves, or from nobody to
+ *   themselves where isNpc is not true, may not change isNpc, and may delete only a character of
+ *   their own or nobody's without isNpc
+ * - _guestReactions: guests may make their own CHAT_REACTION_ALIAS records
+ * - _boardByMaster and _plMakesNothing: kept for the GM alone, and not checked otherwise
+ */
+export const CONFIG_IDENTIFIER = 'Config';
+export const CONFIG_ALIAS = 'config';
+export const PLAY_LIMIT_ATTRIBUTES = [
+  '_plOwnPiecesOnly',
+  '_boardByMaster',
+  '_plMakesNothing',
+  '_guestReactions',
+] as const;
 
 /**
  * The kind of object kept only while connected. It is held only while the person with its
